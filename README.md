@@ -141,7 +141,7 @@ Saving reloads the integration. Frame settings and connected-calendar lists are 
 | HA platform | Entities | Notes |
 |---|---|---|
 | `calendar` | One combined calendar, plus one per Skylight source calendar | Polls 14 days back to 60 days ahead; a calendar view outside that range is fetched from Skylight when you open it (and falls back to the polled events if that fetch fails). `calendar.get_events` works. Create events on the combined calendar; edit and delete them on any writable source calendar. |
-| `todo` | One per Skylight list (Grocery, To-Do, custom lists), plus one chore list per family member | Add, rename, complete and delete. A chore added to a person's list is assigned to them, and its due date sets the chore's day. |
+| `todo` | One per Skylight list (Grocery, To-Do, custom lists), plus one chore list per family member, plus one Up for grabs chore list | Add, rename, complete and delete. A chore added to a person's list is assigned to them, a chore added to Up for grabs is unassigned, and its due date sets the chore's day. A grabbed chore stays on Up for grabs. |
 | `sensor` | See [Sensors](#sensors) | Full details are in each sensor's attributes, for dashboards and automations. |
 | `switch` | Sleeping, sleep mode, night light, show captions, show heart, blur effect, start sound, side by side | Changes the frame directly. **Sleeping** is the app's "Sleep now" and wake; the rest are settings. |
 | `number` | Brightness (0–255), slideshow speed (0–240 s), night light brightness, sleep sound volume | Changes the frame directly. |
