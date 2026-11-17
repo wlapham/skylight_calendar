@@ -141,7 +141,7 @@ Saving reloads the integration. Frame settings and connected-calendar lists are 
 | HA platform | Entities | Notes |
 |---|---|---|
 | `calendar` | One combined calendar, plus one per Skylight source calendar | Polls 14 days back to 60 days ahead; a calendar view outside that range is fetched from Skylight when you open it (and falls back to the polled events if that fetch fails). `calendar.get_events` works. Create events on the combined calendar; edit and delete them on any writable source calendar. |
-| `todo` | One per Skylight list (Grocery, To-Do, custom lists), plus one chore list per family member, plus one Up for grabs chore list | Add, rename, complete and delete. A chore added to a person's list is assigned to them, a chore added to Up for grabs is unassigned, and its due date sets the chore's day. A grabbed chore stays on Up for grabs. |
+| `todo` | One per Skylight list (Grocery, To-Do, custom lists), plus one chore list per family member, plus one Up for grabs chore list | Add, rename, complete and delete. A chore added to a person's list is assigned to them, and its due date sets the chore's day. On Up for grabs, ticking a chore off is refused (see below). |
 | `sensor` | See [Sensors](#sensors) | Full details are in each sensor's attributes, for dashboards and automations. |
 | `switch` | Sleeping, sleep mode, night light, show captions, show heart, blur effect, start sound, side by side | Changes the frame directly. **Sleeping** is the app's "Sleep now" and wake; the rest are settings. |
 | `number` | Brightness (0–255), slideshow speed (0–240 s), night light brightness, sleep sound volume | Changes the frame directly. |
@@ -450,6 +450,8 @@ Names are matched against the frame's family members, ignoring case. A frame's c
 
 You can also add a chore to a family member's to-do list in Home Assistant. It's assigned to them, and its due date becomes the chore's day.
 
+A chore added to the Up for grabs to-do list is unassigned and up for grabs. A chore someone grabs stays on Up for grabs. Ticking one off there is refused, because Skylight needs to know who did it: tick it on the frame, or use `skylight.complete_chore`.
+
 ### Chores that repeat after completion
 
 `skylight.create_chore` accepts `renewal_interval` and `renewal_unit` (`day`, `week` or `month`) together. Skylight schedules the next one from the day it was actually completed, so a 30-day chore finished late on 4 November is next due on 4 December.
@@ -481,7 +483,7 @@ Use the series ID: for `12345-2026-11-04`, pass `12345`. The change applies to e
 
 ### Completing a chore for someone
 
-Ticking a chore on a family member's to-do list completes it for them. `skylight.complete_chore` also handles up-for-grabs chores, which aren't on anyone's list, by naming who gets the stars:
+Ticking a chore on a family member's to-do list completes it for them. `skylight.complete_chore` also handles up-for-grabs chores, which the Up for grabs list can't tick off, by naming who gets the stars:
 
 ```yaml
 action: skylight.complete_chore
@@ -498,7 +500,7 @@ data:
 
 ### Deleting chores
 
-Remove an assigned chore from its family member's to-do list, or call `skylight.delete_chore` with its ID. That action is the only way to remove an up-for-grabs chore. An occurrence ID deletes the whole series.
+Remove an assigned chore from its family member's to-do list, remove an up-for-grabs chore from the Up for grabs list, or call `skylight.delete_chore` with its ID. An occurrence ID deletes the whole series.
 
 ---
 
