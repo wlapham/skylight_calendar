@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import logging
 from typing import Any
-
-from dateutil.parser import parse as parse_datetime
 
 from homeassistant.components.calendar import (
     CalendarEntity,
@@ -22,7 +20,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .api import SkylightAPIError
+from .api import SkylightAPIError, SkylightAuthError
+from .errors import raise_write_error
 from .const import DOMAIN
 from .coordinator import SkylightCalendarCoordinator
 
@@ -79,12 +78,45 @@ async def async_setup_entry(
     entry.async_on_unload(coord.async_add_listener(_handle_update))
 
 
+def _parse_wire_datetime(value: str) -> date | datetime:
+    """Parse a Skylight wire datetime: a bare date is an all-day marker."""
+    if len(value) == 10:
+        return date.fromisoformat(value)
+    if (parsed := dt_util.parse_datetime(value)) is not None:
+        return parsed
+    raise ValueError(f"Unparsable Skylight datetime: {value}")
+
+
+def _as_datetime(value: date | datetime) -> datetime:
+    """Normalise a CalendarEvent start/end (date or datetime) to a datetime."""
+    if isinstance(value, datetime):
+        return value
+    return dt_util.start_of_local_day(value)
+
+
+def _to_all_day(start: date | datetime, end: date | datetime) -> tuple[date, date]:
+    """Collapse an all-day event to Home Assistant's date form.
+
+    Skylight marks all-day events with ``all_day`` and expresses their bounds as
+    midnights (``2026-12-20T00:00:00.000-06:00``), or as bare dates on some
+    feeds. In both forms the end is *exclusive* — the midnight after the last
+    day — which is exactly Home Assistant's convention, so no day is added.
+    Skylight accepts ``ends_at == starts_at`` as a zero-length event; show it
+    on its single day rather than as nothing.
+    """
+    start_day = start.date() if isinstance(start, datetime) else start
+    end_day = end.date() if isinstance(end, datetime) else end
+    if end_day <= start_day:
+        end_day = start_day + timedelta(days=1)
+    return start_day, end_day
+
+
 def _parse_events(
     raw_events: dict, source_id: str | None = None, source_key: str | None = None
 ) -> list[CalendarEvent]:
     """Parse Skylight event feed → CalendarEvent list, optionally filtered by source calendar."""
     events: list[CalendarEvent] = []
-    for ev in raw_events.get("data", []):
+    for ev in raw_events.get("data") or []:
         attrs = ev.get("attributes", {})
         if source_id is not None:
             rels = ev.get("relationships", {}) or {}
@@ -107,14 +139,16 @@ def _parse_events(
         if not starts or not ends:
             continue
         try:
-            start_dt = parse_datetime(starts)
-            end_dt = parse_datetime(ends)
-        except (ValueError, TypeError):
+            start = _parse_wire_datetime(starts)
+            end = _parse_wire_datetime(ends)
+        except ValueError:
             continue
+        if attrs.get("all_day") or not isinstance(start, datetime):
+            start, end = _to_all_day(start, end)
         events.append(
             CalendarEvent(
-                start=start_dt,
-                end=end_dt,
+                start=start,
+                end=end,
                 summary=attrs.get("summary") or "Skylight Event",
                 description=attrs.get("description") or "",
                 location=attrs.get("location") or "",
@@ -139,16 +173,31 @@ def _to_skylight_fields(data: Mapping[str, Any]) -> dict:
     serves both create (all fields) and update (partial patch).
     """
     out: dict[str, Any] = {}
+    start = data.get("dtstart")
+    end = data.get("dtend")
+    if start is not None and end is not None:
+        # HA validates create/edit pairs at its service and websocket boundary
+        # (same type, consistent timezone, end after start), but these entity
+        # methods are also reachable without that layer, and Skylight accepts a
+        # zero-length or backwards event without complaint (an all-day event
+        # with end == start is stored as a single midnight). Apply the same
+        # rules skylight.create_event applies via _event_window.
+        if isinstance(start, datetime) != isinstance(end, datetime):
+            raise HomeAssistantError(
+                "Start and end must both be dates (all-day) or both be date and time."
+            )
+        if end <= start:
+            raise HomeAssistantError("The event has to end after it starts.")
     if "summary" in data:
         out["summary"] = data["summary"]
     if "description" in data:
         out["description"] = data["description"] or ""
     if "location" in data:
         out["location"] = data["location"] or ""
-    if (start := data.get("dtstart")) is not None:
+    if start is not None:
         out["starts_at"] = _wire_datetime(start)
         out["all_day"] = not isinstance(start, datetime)
-    if (end := data.get("dtend")) is not None:
+    if end is not None:
         out["ends_at"] = _wire_datetime(end)
     if rrule := data.get("rrule"):
         # Skylight stores recurrence as a list of iCal lines while HA hands over a
@@ -192,16 +241,10 @@ class _SkylightCalendarBase(
     @property
     def event(self) -> CalendarEvent | None:
         now = dt_util.now()
-        for ev in self._all_events():
-            start = ev.start if isinstance(ev.start, datetime) else None
-            end = ev.end if isinstance(ev.end, datetime) else None
-            if start and end and start <= now <= end:
-                return ev
-        upcoming = [
-            e for e in self._all_events()
-            if isinstance(e.start, datetime) and e.start >= now
-        ]
-        upcoming.sort(key=lambda e: e.start)
+        # An event still running has the earliest start of everything that
+        # ends in the future, so sorting by start puts it first.
+        upcoming = [e for e in self._all_events() if _as_datetime(e.end) > now]
+        upcoming.sort(key=lambda e: _as_datetime(e.start))
         return upcoming[0] if upcoming else None
 
     async def async_get_events(
@@ -210,16 +253,53 @@ class _SkylightCalendarBase(
         start_date: datetime,
         end_date: datetime,
     ) -> list[CalendarEvent]:
-        result = []
-        for ev in self._all_events():
-            ev_start = ev.start if isinstance(ev.start, datetime) else None
-            ev_end = ev.end if isinstance(ev.end, datetime) else None
-            if not ev_start or not ev_end:
-                continue
-            if ev_end < start_date or ev_start > end_date:
-                continue
-            result.append(ev)
-        return result
+        events = self._all_events()
+        if not self.coordinator.covers(start_date.date(), end_date.date()):
+            events = await self._with_live_events(events, start_date, end_date)
+        # Strict overlap, with all-day events compared as local midnights, so a
+        # bare-date event never hits a date/datetime comparison error.
+        return [
+            ev
+            for ev in events
+            if _as_datetime(ev.start) < end_date and _as_datetime(ev.end) > start_date
+        ]
+
+    async def _with_live_events(
+        self, cached: list[CalendarEvent], start_date: datetime, end_date: datetime
+    ) -> list[CalendarEvent]:
+        """Add events fetched live for a view the poll window doesn't cover.
+
+        A calendar view outside the polled range is allowed to be incomplete,
+        never to fail: an API error degrades to the polled events with a log
+        line. An authentication failure is not degraded - it is raised for the
+        caller and a refresh is requested so the next poll reports it too.
+        """
+        try:
+            raw = await self.coordinator.async_fetch_events(
+                start_date.date(), end_date.date()
+            )
+        except SkylightAuthError as err:
+            self.hass.async_create_task(self.coordinator.async_request_refresh())
+            raise HomeAssistantError(
+                "Skylight rejected the sign-in while fetching events; "
+                "re-authenticate the Skylight integration."
+            ) from err
+        except SkylightAPIError as err:
+            _LOGGER.warning(
+                "Could not fetch %s to %s from Skylight (%s); showing the polled window only",
+                start_date.date(),
+                end_date.date(),
+                err,
+            )
+            return cached
+        seen = {ev.uid for ev in cached if ev.uid is not None}
+        merged = list(cached)
+        for ev in _parse_events(raw, self._source_filter(), self._source_key()):
+            if ev.uid is None or ev.uid not in seen:
+                if ev.uid is not None:
+                    seen.add(ev.uid)
+                merged.append(ev)
+        return merged
 
     # ── Writes ──────────────────────────────────────────────────────────
 
@@ -244,8 +324,12 @@ class _SkylightCalendarBase(
                 rrule=fields.get("rrule"),
                 timezone=self._timezone(),
             )
-        except SkylightAPIError as err:
-            raise HomeAssistantError(f"Skylight rejected the new event: {err}") from err
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="creating the event",
+                api_message=f"Skylight rejected the new event: {err}",
+            )
         await self.coordinator.async_request_refresh()
 
     async def async_update_event(
@@ -264,10 +348,12 @@ class _SkylightCalendarBase(
             await self.coordinator.api.update_calendar_event(
                 self._frame_id, uid, attributes
             )
-        except SkylightAPIError as err:
-            raise HomeAssistantError(
-                f"Skylight rejected the event update: {err}"
-            ) from err
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="updating the event",
+                api_message=f"Skylight rejected the event update: {err}",
+            )
         await self.coordinator.async_request_refresh()
 
     async def async_delete_event(
@@ -279,8 +365,12 @@ class _SkylightCalendarBase(
         _reject_recurrence_range(recurrence_range)
         try:
             await self.coordinator.api.delete_calendar_event(self._frame_id, uid)
-        except SkylightAPIError as err:
-            raise HomeAssistantError(f"Skylight rejected the delete: {err}") from err
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="deleting the event",
+                api_message=f"Skylight rejected the delete: {err}",
+            )
         await self.coordinator.async_request_refresh()
 
 

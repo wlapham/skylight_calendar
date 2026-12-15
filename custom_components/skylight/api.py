@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import json as _json
 import logging
+import re as _re
 from typing import Any
 
 import aiohttp
@@ -23,6 +25,14 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 TokenUpdateCallback = Callable[[str, str, str | None], Awaitable[None]]
+
+# One shared timeout for API calls. Module-level so the offline HTTP tests can
+# shorten it instead of waiting out the real 20 s.
+_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20)
+
+# Media uploads push the largest payloads through a presigned S3 PUT; give
+# them their own (more generous) ceiling instead of the session default.
+_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300)
 
 
 def _sigv4_sign(
@@ -134,7 +144,47 @@ class SkylightAuthError(Exception):
 
 
 class SkylightAPIError(Exception):
-    """Raised on non-401 HTTP failures."""
+    """Raised on non-401 HTTP failures, and before any request when a path or
+    record id is refused (see ``_id`` and ``_PATH_RE``)."""
+
+
+def auth_error_message(action: str) -> str:
+    """User-facing message for an auth failure while doing ``action``."""
+    return (
+        f"Skylight rejected the sign-in while {action}; "
+        "re-authenticate the Skylight integration."
+    )
+
+
+_ID_RE = _re.compile(r"[A-Za-z0-9_-]+")
+# The finished path, checked at the one place every request goes through:
+# /api/ followed only by segments an id could legally be. Whatever way a
+# caller assembled the string — f-string, alias, concatenation, .format —
+# nothing outside this shape ever becomes a URL.
+_PATH_RE = _re.compile(r"/api(?:/[A-Za-z0-9_-]+)+")
+
+
+def _id(value: Any) -> str:
+    """A record id as one URL path segment, or a refusal before any request.
+
+    Ids are opaque tokens of letters, digits, ``-`` and ``_``. Nothing else is
+    allowed here because the path is built as a string and yarl resolves
+    ``..`` in it: an id of ``../chores/1`` interpolated into
+    ``/frames/{fid}/lists/{id}`` would send ``DELETE …/chores/1``, and
+    enough ``../`` reaches another frame. Wrapping every id at the call site
+    names the offending value in the error; ``_request_once`` separately
+    refuses any finished path that is not made of such segments, so a path
+    assembled some other way cannot escape either. A structural test
+    (tests/test_path_id_validation.py) catches the obvious forgets.
+    """
+    if value is None or isinstance(value, bool):
+        raise SkylightAPIError(f"refusing to use {value!r} as a record id")
+    text = str(value)
+    if not _ID_RE.fullmatch(text):
+        raise SkylightAPIError(
+            f"refusing to build a request path with id {text!r}: not an identifier"
+        )
+    return text
 
 
 def _compact(**fields: Any) -> dict:
@@ -173,6 +223,10 @@ class SkylightAPI:
         self._refresh_token = refresh_token
         self._device_fingerprint = device_fingerprint or ""
         self._token_update_cb = token_update_cb
+        # Single-flight refresh: concurrent 401s must not stampede the OAuth
+        # endpoint — if Skylight rotates refresh tokens, the second caller's
+        # already-consumed token would be rejected and strand the entry.
+        self._refresh_lock = asyncio.Lock()
         # GET url -> (etag, raw body), for the handful of getters marked
         # cacheable=True. The raw text is stored rather than the parsed object so
         # a caller can never mutate another poll's data.
@@ -196,6 +250,41 @@ class SkylightAPI:
         cacheable: bool = False,
         _retry: bool = True,
     ) -> Any:
+        """One API call, with transport failures mapped to SkylightAPIError.
+
+        aiohttp raises TimeoutError/ClientError subtypes that no caller's
+        mapped catch — and not the calendar read path's degrade clause — knew
+        about, so an outage or a stall used to surface raw tracebacks. Wrap at
+        the boundary once; the 401-retry re-enters through here and is covered
+        too.
+        """
+        try:
+            return await self._request_once(
+                method,
+                path,
+                params=params,
+                json_body=json_body,
+                cacheable=cacheable,
+                _retry=_retry,
+            )
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise SkylightAPIError(f"{method} {path} failed: {err}") from err
+
+    async def _request_once(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Any | None = None,
+        cacheable: bool = False,
+        _retry: bool = True,
+    ) -> Any:
+        if not _PATH_RE.fullmatch(path):
+            raise SkylightAPIError(
+                f"refusing to build a request to {path!r}: not a /api/ path "
+                "made of id-safe segments"
+            )
         url = URL(f"{BASE_URL}{path}")
         headers = {
             "Accept": "application/json",
@@ -203,6 +292,10 @@ class SkylightAPI:
             "User-Agent": USER_AGENT,
             "Skylight-Api-Version": API_VERSION,
         }
+        # The token this request actually went out with: the 401 handler hands
+        # it to the refresh so a caller that waited on the lock behind a
+        # concurrent refresh can skip the second refresh entirely.
+        sent_token = self._access_token
         if json_body is not None:
             headers["Content-Type"] = "application/json"
 
@@ -230,7 +323,7 @@ class SkylightAPI:
             headers=headers,
             params=clean_params,
             json=json_body,
-            timeout=aiohttp.ClientTimeout(total=20),
+            timeout=_REQUEST_TIMEOUT,
         ) as resp:
             if resp.status == 304 and cache_key is not None:
                 cached = self._etags.get(cache_key)
@@ -242,7 +335,7 @@ class SkylightAPI:
                 raise SkylightAPIError(f"GET {path} → 304 without a cached body")
             if resp.status == 401 and _retry:
                 _LOGGER.debug("Skylight 401 on %s — refreshing token", path)
-                await self._refresh_access_token()
+                await self._refresh_access_token(stale_token=sent_token)
                 return await self._request(
                     method,
                     path,
@@ -285,54 +378,68 @@ class SkylightAPI:
                 return {}
             return _json.loads(text)
 
-    async def _refresh_access_token(self) -> None:
-        payload = {
-            "grant_type": "refresh_token",
-            "refresh_token": self._refresh_token,
-            "client_id": CLIENT_ID,
-            "scope": "everything",
-            "skylight_api_client_device_fingerprint": self._device_fingerprint,
-            "skylight_api_client_device_platform": "web",
-            "skylight_api_client_device_name": "home-assistant",
-            "skylight_api_client_device_os_version": "10",
-            "skylight_api_client_device_app_version": "unknown",
-            "skylight_api_client_device_hardware": "3",
-            "source": "web",
-        }
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-        }
-        async with self._session.post(
-            OAUTH_URL,
-            data=payload,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=15),
-        ) as resp:
-            body = await resp.text()
-            if resp.status != 200:
-                raise SkylightAuthError(
-                    f"OAuth refresh failed ({resp.status}): {body[:200]}"
-                )
-            data = _json.loads(body)
-
-        new_access = data.get("access_token")
-        new_refresh = data.get("refresh_token", self._refresh_token)
-        if not new_access:
-            raise SkylightAuthError(f"OAuth refresh: no access_token in response: {data}")
-
-        self._access_token = new_access
-        self._refresh_token = new_refresh
-        _LOGGER.debug("Skylight tokens refreshed")
-
-        if self._token_update_cb is not None:
+    async def _refresh_access_token(self, stale_token: str | None = None) -> None:
+        async with self._refresh_lock:
+            if stale_token is not None and self._access_token != stale_token:
+                # A concurrent caller refreshed while we waited on the lock;
+                # the retry below sends the new token, so skip the re-refresh.
+                _LOGGER.debug("Skylight token already refreshed concurrently — reusing it")
+                return
+            payload = {
+                "grant_type": "refresh_token",
+                "refresh_token": self._refresh_token,
+                "client_id": CLIENT_ID,
+                "scope": "everything",
+                "skylight_api_client_device_fingerprint": self._device_fingerprint,
+                "skylight_api_client_device_platform": "web",
+                "skylight_api_client_device_name": "home-assistant",
+                "skylight_api_client_device_os_version": "10",
+                "skylight_api_client_device_app_version": "unknown",
+                "skylight_api_client_device_hardware": "3",
+                "source": "web",
+            }
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+            }
             try:
-                await self._token_update_cb(
-                    new_access, new_refresh, self._device_fingerprint
+                async with self._session.post(
+                    OAUTH_URL,
+                    data=payload,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    body = await resp.text()
+                    if resp.status != 200:
+                        raise SkylightAuthError(
+                            f"OAuth refresh failed ({resp.status}): {body[:200]}"
+                        )
+                    data = _json.loads(body)
+            except (TimeoutError, aiohttp.ClientError) as err:
+                # A network failure while refreshing is not an auth failure —
+                # surface it as an API error so callers' mapped catches see it.
+                raise SkylightAPIError(f"OAuth refresh failed: {err}") from err
+
+            new_access = data.get("access_token")
+            new_refresh = data.get("refresh_token", self._refresh_token)
+            if not new_access:
+                raise SkylightAuthError(
+                    "OAuth refresh: no access_token in response "
+                    f"(keys: {sorted(data) if isinstance(data, dict) else type(data).__name__})"
                 )
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("Token persistence callback failed")
+
+            self._access_token = new_access
+            self._refresh_token = new_refresh
+            _LOGGER.debug("Skylight tokens refreshed")
+
+            if self._token_update_cb is not None:
+                try:
+                    await self._token_update_cb(
+                        new_access, new_refresh, self._device_fingerprint
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Token persistence callback failed")
 
     # ── Endpoints ───────────────────────────────────────────────────────
 
@@ -354,7 +461,7 @@ class SkylightAPI:
         return out
 
     async def get_frame(self, frame_id: str) -> dict:
-        return await self._request("GET", f"/api/frames/{frame_id}", cacheable=True)
+        return await self._request("GET", f"/api/frames/{_id(frame_id)}", cacheable=True)
 
     async def get_devices(self, frame_id: str) -> list[dict]:
         """List devices attached to a frame.
@@ -366,7 +473,7 @@ class SkylightAPI:
         {id, attributes}.
         """
         resp = await self._request(
-            "GET", f"/api/frames/{frame_id}/devices", cacheable=True
+            "GET", f"/api/frames/{_id(frame_id)}/devices", cacheable=True
         )
         return [
             {"id": str(d.get("id")), "attributes": d.get("attributes", {}) or {}}
@@ -385,8 +492,25 @@ class SkylightAPI:
         """
         return await self._request(
             "PATCH",
-            f"/api/frames/{frame_id}/devices/{device_id}",
+            f"/api/frames/{_id(frame_id)}/devices/{_id(device_id)}",
             json_body=attributes,
+        )
+
+    async def set_device_sleeping(
+        self, frame_id: str, device_id: str, sleeping: bool
+    ) -> dict:
+        """Sleep the screen now (``start_sleep``) or wake it (``end_sleep``).
+
+        This is the app's "Sleep now" — the website has no such control. The
+        route was read out of the Android app's bundle (2.36.0,
+        ``updateDeviceSleep``): a POST with no body onto one of two action
+        paths. Nothing here touches the sleep schedule; the resulting state
+        is the device's ``currently_sleeping``.
+        """
+        action = "start_sleep" if sleeping else "end_sleep"
+        return await self._request(
+            "POST",
+            f"/api/frames/{_id(frame_id)}/devices/{_id(device_id)}/{action}",
         )
 
     async def get_alarms(self, frame_id: str, device_id: str) -> list[dict]:
@@ -395,7 +519,7 @@ class SkylightAPI:
         Only the collection route exists — ``GET .../alarms/{id}`` is a 404.
         """
         resp = await self._request(
-            "GET", f"/api/frames/{frame_id}/devices/{device_id}/alarms"
+            "GET", f"/api/frames/{_id(frame_id)}/devices/{_id(device_id)}/alarms"
         )
         return [
             {"id": str(a.get("id")), "attributes": a.get("attributes", {}) or {}}
@@ -412,7 +536,7 @@ class SkylightAPI:
         """
         return await self._request(
             "PATCH",
-            f"/api/frames/{frame_id}/devices/{device_id}/alarms/{alarm_id}",
+            f"/api/frames/{_id(frame_id)}/devices/{_id(device_id)}/alarms/{_id(alarm_id)}",
             json_body=attributes,
         )
 
@@ -421,7 +545,7 @@ class SkylightAPI:
     ) -> dict:
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/calendar_events",
+            f"/api/frames/{_id(frame_id)}/calendar_events",
             params={"date_min": date_min, "date_max": date_max, "timezone": timezone},
         )
 
@@ -465,7 +589,7 @@ class SkylightAPI:
             ),
         }
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/calendar_events", json_body=body
+            "POST", f"/api/frames/{_id(frame_id)}/calendar_events", json_body=body
         )
 
     async def update_calendar_event(
@@ -479,30 +603,30 @@ class SkylightAPI:
         """
         return await self._request(
             "PUT",
-            f"/api/frames/{frame_id}/calendar_events/{event_id}",
+            f"/api/frames/{_id(frame_id)}/calendar_events/{_id(event_id)}",
             json_body=attributes,
         )
 
     async def delete_calendar_event(self, frame_id: str, event_id: str) -> None:
         await self._request(
-            "DELETE", f"/api/frames/{frame_id}/calendar_events/{event_id}"
+            "DELETE", f"/api/frames/{_id(frame_id)}/calendar_events/{_id(event_id)}"
         )
 
     async def get_source_calendars(self, frame_id: str) -> dict:
         return await self._request(
-            "GET", f"/api/frames/{frame_id}/source_calendars", cacheable=True
+            "GET", f"/api/frames/{_id(frame_id)}/source_calendars", cacheable=True
         )
 
     async def get_categories(self, frame_id: str, include_profiles: bool = True) -> dict:
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/categories",
+            f"/api/frames/{_id(frame_id)}/categories",
             params={"include_profiles": "true" if include_profiles else None},
             cacheable=True,
         )
 
     async def get_lists(self, frame_id: str) -> dict:
-        return await self._request("GET", f"/api/frames/{frame_id}/lists")
+        return await self._request("GET", f"/api/frames/{_id(frame_id)}/lists")
 
     async def create_list(
         self, frame_id: str, label: str, kind: str = "to_do", color: str | None = None
@@ -510,31 +634,31 @@ class SkylightAPI:
         """Create a list (JSON:API POST). ``kind`` is ``shopping`` or ``to_do``."""
         doc = _jsonapi_doc("list", {"label": label, "kind": kind, "color": color})
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/lists", json_body=doc
+            "POST", f"/api/frames/{_id(frame_id)}/lists", json_body=doc
         )
 
     async def update_list(self, frame_id: str, list_id: str, attributes: dict) -> dict:
         """Partial update of a list (JSON:API PUT) — ``label``, ``kind``, ``color``."""
         return await self._request(
             "PUT",
-            f"/api/frames/{frame_id}/lists/{list_id}",
+            f"/api/frames/{_id(frame_id)}/lists/{_id(list_id)}",
             json_body=_jsonapi_doc("list", attributes),
         )
 
     async def delete_list(self, frame_id: str, list_id: str) -> None:
-        await self._request("DELETE", f"/api/frames/{frame_id}/lists/{list_id}")
+        await self._request("DELETE", f"/api/frames/{_id(frame_id)}/lists/{_id(list_id)}")
 
     async def get_list_items(self, frame_id: str, list_id: str) -> dict:
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/lists/{list_id}",
+            f"/api/frames/{_id(frame_id)}/lists/{_id(list_id)}",
             params={"include": "list_items"},
         )
 
     async def add_list_item(self, frame_id: str, list_id: str, label: str) -> dict:
         return await self._request(
             "POST",
-            f"/api/frames/{frame_id}/lists/{list_id}/list_items",
+            f"/api/frames/{_id(frame_id)}/lists/{_id(list_id)}/list_items",
             json_body={"label": label},
         )
 
@@ -543,13 +667,13 @@ class SkylightAPI:
     ) -> dict:
         return await self._request(
             "PUT",
-            f"/api/frames/{frame_id}/lists/{list_id}/list_items/{item_id}",
+            f"/api/frames/{_id(frame_id)}/lists/{_id(list_id)}/list_items/{_id(item_id)}",
             json_body=attrs,
         )
 
     async def delete_list_item(self, frame_id: str, list_id: str, item_id: str) -> None:
         await self._request(
-            "DELETE", f"/api/frames/{frame_id}/lists/{list_id}/list_items/{item_id}"
+            "DELETE", f"/api/frames/{_id(frame_id)}/lists/{_id(list_id)}/list_items/{_id(item_id)}"
         )
 
     async def get_chores(
@@ -568,7 +692,7 @@ class SkylightAPI:
         """
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/chores",
+            f"/api/frames/{_id(frame_id)}/chores",
             params={
                 "after": after,
                 "before": before,
@@ -621,7 +745,7 @@ class SkylightAPI:
             "category_ids": [str(c) for c in category_ids],
         }
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/chores/create_multiple", json_body=body
+            "POST", f"/api/frames/{_id(frame_id)}/chores/create_multiple", json_body=body
         )
 
     async def update_chore(
@@ -641,7 +765,7 @@ class SkylightAPI:
         """
         return await self._request(
             "PUT",
-            f"/api/frames/{frame_id}/chores/{chore_id}",
+            f"/api/frames/{_id(frame_id)}/chores/{_id(chore_id)}",
             json_body=dict(attributes),
         )
 
@@ -687,7 +811,7 @@ class SkylightAPI:
         """
         return await self._request(
             "PUT",
-            f"/api/frames/{frame_id}/chores/{chore_id}/completions",
+            f"/api/frames/{_id(frame_id)}/chores/{_id(chore_id)}/completions",
             json_body=_compact(
                 status=CHORE_STATUS_COMPLETE,
                 instance_date=instance_date,
@@ -720,7 +844,7 @@ class SkylightAPI:
         """
         return await self._request(
             "PUT",
-            f"/api/frames/{frame_id}/chores/{chore_id}/completions",
+            f"/api/frames/{_id(frame_id)}/chores/{_id(chore_id)}/completions",
             json_body=_compact(
                 status=CHORE_STATUS_PENDING,
                 instance_date=instance_date,
@@ -729,12 +853,12 @@ class SkylightAPI:
         )
 
     async def delete_chore(self, frame_id: str, chore_id: str) -> None:
-        await self._request("DELETE", f"/api/frames/{frame_id}/chores/{chore_id}")
+        await self._request("DELETE", f"/api/frames/{_id(frame_id)}/chores/{_id(chore_id)}")
 
     async def get_meals(self, frame_id: str, date_min: str, date_max: str) -> dict:
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/meals/sittings",
+            f"/api/frames/{_id(frame_id)}/meals/sittings",
             params={
                 "date_min": date_min,
                 "date_max": date_max,
@@ -744,7 +868,7 @@ class SkylightAPI:
 
     async def get_meal_categories(self, frame_id: str) -> dict:
         """Meal slots for the frame (Breakfast, Lunch, Dinner, Snack)."""
-        return await self._request("GET", f"/api/frames/{frame_id}/meals/categories")
+        return await self._request("GET", f"/api/frames/{_id(frame_id)}/meals/categories")
 
     async def create_meal_sitting(
         self,
@@ -763,11 +887,30 @@ class SkylightAPI:
             **_compact(meal_recipe_id=recipe_id),
         }
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/meals/sittings", json_body=body
+            "POST", f"/api/frames/{_id(frame_id)}/meals/sittings", json_body=body
         )
 
     async def get_reward_points(self, frame_id: str) -> dict:
-        return await self._request("GET", f"/api/frames/{frame_id}/reward_points")
+        return await self._request("GET", f"/api/frames/{_id(frame_id)}/reward_points")
+
+    async def adjust_reward_points(
+        self, frame_id: str, category_ids: list[str], points: int
+    ) -> dict:
+        """Give (positive ``points``) or take away (negative) stars directly.
+
+        The same call the Skylight app's "Give stars" sheet makes: a flat body
+        with the members' ``category_ids`` and a signed ``points`` delta, applied
+        to each member. Taking stars away needs a Calendar Plus subscription on
+        Skylight's side; without it the request is rejected.
+        """
+        return await self._request(
+            "POST",
+            f"/api/frames/{_id(frame_id)}/reward_points",
+            json_body={
+                "category_ids": [str(c) for c in category_ids],
+                "points": int(points),
+            },
+        )
 
     async def get_rewards(
         self,
@@ -784,7 +927,7 @@ class SkylightAPI:
         """
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/rewards",
+            f"/api/frames/{_id(frame_id)}/rewards",
             params={
                 "redeemed_at_min": redeemed_at_min,
                 "redeemed_at_max": redeemed_at_max,
@@ -824,7 +967,7 @@ class SkylightAPI:
             "category_ids": [str(c) for c in category_ids or []],
         }
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/rewards", json_body=body
+            "POST", f"/api/frames/{_id(frame_id)}/rewards", json_body=body
         )
 
     async def update_reward(
@@ -844,11 +987,11 @@ class SkylightAPI:
         if category_ids is not None:
             body["category_ids"] = [str(c) for c in category_ids]
         return await self._request(
-            "PATCH", f"/api/frames/{frame_id}/rewards/{reward_id}", json_body=body
+            "PATCH", f"/api/frames/{_id(frame_id)}/rewards/{_id(reward_id)}", json_body=body
         )
 
     async def delete_reward(self, frame_id: str, reward_id: str) -> None:
-        await self._request("DELETE", f"/api/frames/{frame_id}/rewards/{reward_id}")
+        await self._request("DELETE", f"/api/frames/{_id(frame_id)}/rewards/{_id(reward_id)}")
 
     async def redeem_reward(
         self, frame_id: str, reward_id: str, category_id: str | None = None
@@ -856,7 +999,7 @@ class SkylightAPI:
         """Spend points on a reward. ``category_id`` is the redeeming member."""
         return await self._request(
             "POST",
-            f"/api/frames/{frame_id}/rewards/{reward_id}/redeem",
+            f"/api/frames/{_id(frame_id)}/rewards/{_id(reward_id)}/redeem",
             json_body=_compact(category_id=category_id),
         )
 
@@ -864,7 +1007,7 @@ class SkylightAPI:
         """Cancel a redemption and refund the points."""
         return await self._request(
             "POST",
-            f"/api/frames/{frame_id}/rewards/{reward_id}/unredeem",
+            f"/api/frames/{_id(frame_id)}/rewards/{_id(reward_id)}/unredeem",
             json_body={},
         )
 
@@ -874,7 +1017,7 @@ class SkylightAPI:
         Returns a flat list of task_box_item records — the pool the frame
         pulls from when adding an ad-hoc chore from its touchscreen.
         """
-        return await self._request("GET", f"/api/frames/{frame_id}/task_box/items")
+        return await self._request("GET", f"/api/frames/{_id(frame_id)}/task_box/items")
 
     async def create_task_box_item(
         self,
@@ -899,19 +1042,19 @@ class SkylightAPI:
             },
         )
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/task_box/items", json_body=doc
+            "POST", f"/api/frames/{_id(frame_id)}/task_box/items", json_body=doc
         )
 
     async def get_recipes(self, frame_id: str, include: str = "meal_category") -> dict:
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/meals/recipes",
+            f"/api/frames/{_id(frame_id)}/meals/recipes",
             params={"include": include},
         )
 
     async def get_recipe(self, frame_id: str, recipe_id: str) -> dict:
         return await self._request(
-            "GET", f"/api/frames/{frame_id}/meals/recipes/{recipe_id}"
+            "GET", f"/api/frames/{_id(frame_id)}/meals/recipes/{_id(recipe_id)}"
         )
 
     async def create_recipe(
@@ -929,7 +1072,7 @@ class SkylightAPI:
             **_compact(meal_category_id=meal_category_id),
         }
         return await self._request(
-            "POST", f"/api/frames/{frame_id}/meals/recipes", json_body=body
+            "POST", f"/api/frames/{_id(frame_id)}/meals/recipes", json_body=body
         )
 
     async def update_recipe(
@@ -939,26 +1082,26 @@ class SkylightAPI:
         ``description``, ``meal_category_id``."""
         return await self._request(
             "PATCH",
-            f"/api/frames/{frame_id}/meals/recipes/{recipe_id}",
+            f"/api/frames/{_id(frame_id)}/meals/recipes/{_id(recipe_id)}",
             json_body=attributes,
         )
 
     async def delete_recipe(self, frame_id: str, recipe_id: str) -> None:
         await self._request(
-            "DELETE", f"/api/frames/{frame_id}/meals/recipes/{recipe_id}"
+            "DELETE", f"/api/frames/{_id(frame_id)}/meals/recipes/{_id(recipe_id)}"
         )
 
     async def add_recipe_to_grocery_list(self, frame_id: str, recipe_id: str) -> dict:
         """Push a recipe's ingredients onto the frame's default grocery list."""
         return await self._request(
             "POST",
-            f"/api/frames/{frame_id}/meals/recipes/{recipe_id}/add_to_grocery_list",
+            f"/api/frames/{_id(frame_id)}/meals/recipes/{_id(recipe_id)}/add_to_grocery_list",
             json_body={},
         )
 
     async def get_albums(self, frame_id: str) -> dict:
         """Photo albums configured on the frame."""
-        return await self._request("GET", f"/api/frames/{frame_id}/albums")
+        return await self._request("GET", f"/api/frames/{_id(frame_id)}/albums")
 
     async def get_avatars(self) -> dict:
         """Account-wide avatar options (used on family member profiles)."""
@@ -1012,7 +1155,10 @@ class SkylightAPI:
         key = f"{prefix}/{_uuid.uuid4()}.{ext}"
         s3_url = f"https://{bucket}.s3.{region}.amazonaws.com/{key}?x-id=PutObject"
 
-        put_headers = _sigv4_sign(
+        # SHA-256 of the complete body is CPU-bound: sign it off the event loop
+        # so a large video on slow hardware can't hold up Home Assistant.
+        put_headers = await asyncio.to_thread(
+            _sigv4_sign,
             "PUT",
             s3_url,
             headers={"Content-Type": content_type},
@@ -1024,15 +1170,18 @@ class SkylightAPI:
         )
         put_headers["Content-Length"] = str(len(file_data))
 
-        async with self._session.put(
-            s3_url, data=file_data, headers=put_headers
-        ) as resp:
-            if resp.status not in (200, 204):
-                text = await resp.text()
-                raise SkylightAPIError(
-                    f"S3 upload failed {resp.status}: {text[:200]}"
-                )
-            etag = (resp.headers.get("ETag") or "").strip('"')
+        try:
+            async with self._session.put(
+                s3_url, data=file_data, headers=put_headers, timeout=_UPLOAD_TIMEOUT
+            ) as resp:
+                if resp.status not in (200, 204):
+                    text = await resp.text()
+                    raise SkylightAPIError(
+                        f"S3 upload failed {resp.status}: {text[:200]}"
+                    )
+                etag = (resp.headers.get("ETag") or "").strip('"')
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise SkylightAPIError(f"S3 upload failed: {err}") from err
 
         return await self.notify_media_upload(
             frame_ids=frame_ids,
@@ -1047,8 +1196,19 @@ class SkylightAPI:
         """Photo/message feed."""
         return await self._request(
             "GET",
-            f"/api/frames/{frame_id}/messages",
+            f"/api/frames/{_id(frame_id)}/messages",
             params={"page_token": page_token},
+        )
+
+    async def delete_message(self, frame_id: str, message_id: str) -> None:
+        """Delete one uploaded photo or video from the frame.
+
+        Uploads are "messages" in Skylight's feed. The website deletes one
+        with a plain DELETE on the message resource (captured 2026-12-14,
+        answered 200); there is no bulk route.
+        """
+        await self._request(
+            "DELETE", f"/api/frames/{_id(frame_id)}/messages/{_id(message_id)}"
         )
 
 
@@ -1087,7 +1247,10 @@ async def exchange_refresh_token(
             raise SkylightAuthError(f"Refresh exchange failed ({resp.status}): {text[:200]}")
         data = _json.loads(text)
     if not data.get("access_token"):
-        raise SkylightAuthError(f"Refresh exchange: no access_token: {data}")
+        raise SkylightAuthError(
+            "Refresh exchange: no access_token "
+            f"(keys: {sorted(data) if isinstance(data, dict) else type(data).__name__})"
+        )
     return {
         "access_token": data["access_token"],
         "refresh_token": data.get("refresh_token", refresh_token),
@@ -1143,7 +1306,11 @@ async def exchange_authorization_code(
             )
         data = _json.loads(text)
     if not data.get("access_token") or not data.get("refresh_token"):
-        raise SkylightAuthError(f"Code exchange: missing tokens: {data}")
+        # Keys only: a partial response can contain a live token.
+        raise SkylightAuthError(
+            "Code exchange: missing tokens "
+            f"(keys: {sorted(data) if isinstance(data, dict) else type(data).__name__})"
+        )
     return {
         "access_token": data["access_token"],
         "refresh_token": data["refresh_token"],

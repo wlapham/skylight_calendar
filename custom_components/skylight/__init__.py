@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import logging
 import mimetypes
 from pathlib import Path
@@ -13,13 +13,14 @@ import voluptuous as vol
 
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, Unauthorized, UnknownUser
 from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
-from .api import SkylightAPI, SkylightAPIError
+from .api import SkylightAPI, SkylightAPIError, SkylightAuthError
+from .errors import raise_write_error
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_CALENDAR_INTERVAL,
@@ -148,6 +149,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "frame_coordinator": frame_coord,
         "photos_coordinator": photos_coord,
         "buddy_coordinator": buddy_coord,
+        # Setup-time entry data/options, compared by _async_reload_entry so a
+        # token-only update (see _persist_tokens) skips the full reload.
+        "_setup_snapshot": (dict(entry.data), dict(entry.options)),
     }
 
     device_registry = dr.async_get(hass)
@@ -167,21 +171,71 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+# Entry-data keys that rotate during normal operation; updating them must not
+# reload the entry (see _async_reload_entry).
+_TOKEN_KEYS = frozenset({CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN, CONF_DEVICE_FINGERPRINT})
+
+
+def _tokens_only_changed(
+    old_data: Mapping[str, Any],
+    new_data: Mapping[str, Any],
+    old_options: Mapping[str, Any],
+    new_options: Mapping[str, Any],
+) -> bool:
+    """Whether a config-entry update only rotated auth tokens.
+
+    The client already holds the new tokens in memory (and _persist_tokens
+    stores them through async_update_entry), so a reload would tear down every
+    platform for an hourly no-op — and strand in-flight requests while no
+    entries are loaded.
+    """
+
+    def without_tokens(data: Mapping[str, Any]) -> dict:
+        return {k: v for k, v in data.items() if k not in _TOKEN_KEYS}
+
+    return without_tokens(old_data) == without_tokens(new_data) and dict(old_options) == dict(
+        new_options
+    )
+
+
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload after the options flow saves."""
+    """Reload after the options flow saves — but not for token rotations.
+
+    _persist_tokens stores refreshed tokens through async_update_entry, which
+    fires this listener on every routine refresh (~hourly). Reloading there
+    tears down all platforms for a no-op; when only token keys moved, refresh
+    the snapshot and carry on with the already-updated client.
+    """
+    runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    snapshot = runtime.get("_setup_snapshot") if runtime else None
+    if snapshot is not None and _tokens_only_changed(
+        snapshot[0], entry.data, snapshot[1], entry.options
+    ):
+        runtime["_setup_snapshot"] = (dict(entry.data), dict(entry.options))
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
 SERVICE_UPLOAD_MEDIA = "upload_media"
+SERVICE_CREATE_EVENT = "create_event"
+SERVICE_UPDATE_EVENT = "update_event"
+SERVICE_DELETE_EVENT = "delete_event"
+SERVICE_GET_EVENTS = "get_events"
+SERVICE_GET_REWARDS = "get_rewards"
+SERVICE_GET_CALENDARS = "get_calendars"
+SERVICE_GET_PHOTOS = "get_photos"
 SERVICE_CREATE_CHORE = "create_chore"
 SERVICE_UPDATE_CHORE = "update_chore"
 SERVICE_COMPLETE_CHORE = "complete_chore"
 SERVICE_CREATE_TASK = "create_task"
 SERVICE_CREATE_LIST = "create_list"
 SERVICE_DELETE_LIST = "delete_list"
+SERVICE_DELETE_PHOTO = "delete_photo"
 SERVICE_DELETE_CHORE = "delete_chore"
 SERVICE_CREATE_REWARD = "create_reward"
 SERVICE_REDEEM_REWARD = "redeem_reward"
+SERVICE_ADD_STARS = "add_stars"
+SERVICE_REMOVE_STARS = "remove_stars"
 SERVICE_CREATE_RECIPE = "create_recipe"
 SERVICE_PLAN_MEAL = "plan_meal"
 SERVICE_ADD_RECIPE_TO_GROCERY_LIST = "add_recipe_to_grocery_list"
@@ -196,6 +250,13 @@ _ALLOWED_EXTS = {
 # Every service accepts an optional frame_id; it's only required when more than
 # one frame is configured.
 _FRAME_ID_FIELD = {vol.Optional("frame_id"): vol.All(str, vol.Length(min=1))}
+# Record ids that end up in a request path: opaque tokens of letters, digits,
+# "-" and "_" — Skylight's numeric ids, and the digit-dash chore occurrence
+# ids such as 12345-2026-11-11-1400. Anything else — "../x", "a/b", "a?b" —
+# is refused here with a validation error; api._id refuses it again at the
+# client boundary. (frame_id is an entry selector, resolved by _resolve_entry,
+# not one of these.)
+_ID = vol.All(cv.string, vol.Match(r"[A-Za-z0-9_-]+\Z"))
 _SUMMARY = vol.All(str, vol.Length(min=1))
 _POINTS = vol.All(vol.Coerce(int), vol.Range(min=0))
 
@@ -207,6 +268,80 @@ UPLOAD_MEDIA_SCHEMA = vol.Schema(
         **_FRAME_ID_FIELD,
     }
 )
+
+CREATE_EVENT_SCHEMA = vol.Schema(
+    {
+        vol.Required("summary"): _SUMMARY,
+        # A bare date makes an all-day event; a date and time makes a timed one.
+        # cv.date first: cv.datetime also accepts a bare date (as midnight).
+        vol.Required("start"): vol.Any(cv.date, cv.datetime),
+        vol.Optional("end"): vol.Any(cv.date, cv.datetime),
+        vol.Optional("description"): cv.string,
+        vol.Optional("location"): cv.string,
+        # Unlike chores, Skylight keeps one event for all its assignees.
+        vol.Optional("assignees"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("category_ids"): vol.All(cv.ensure_list, [cv.string]),
+        # A connected calendar (Google, iCloud) to sync the event to, by name.
+        vol.Optional("calendar"): vol.All(cv.string, vol.Strip, vol.Length(min=1)),
+        **_FRAME_ID_FIELD,
+    }
+)
+
+
+_EVENT_TIME = vol.Any(cv.date, cv.datetime)  # cv.date first; see CREATE_EVENT_SCHEMA
+
+UPDATE_EVENT_SCHEMA = vol.Schema(
+    {
+        vol.Required("event_id"): _ID,
+        vol.Optional("summary"): _SUMMARY,
+        vol.Optional("start"): _EVENT_TIME,
+        vol.Optional("end"): _EVENT_TIME,
+        vol.Optional("description"): cv.string,
+        vol.Optional("location"): cv.string,
+        # Replaces the event's family members; an empty list unassigns it.
+        vol.Optional("assignees"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("category_ids"): vol.All(cv.ensure_list, [cv.string]),
+        **_FRAME_ID_FIELD,
+    }
+)
+
+DELETE_EVENT_SCHEMA = vol.Schema(
+    {
+        vol.Required("event_id"): _ID,
+        **_FRAME_ID_FIELD,
+    }
+)
+
+GET_CALENDARS_SCHEMA = vol.Schema({**_FRAME_ID_FIELD})
+
+GET_PHOTOS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("limit", default=25): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+        **_FRAME_ID_FIELD,
+    }
+)
+
+GET_EVENTS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("start"): cv.date,
+        vol.Optional("end"): cv.date,
+        vol.Optional("query"): cv.string,
+        **_FRAME_ID_FIELD,
+    }
+)
+
+GET_REWARDS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("query"): cv.string,
+        vol.Optional("who"): cv.string,
+        vol.Optional("include_redeemed", default=False): cv.boolean,
+        **_FRAME_ID_FIELD,
+    }
+)
+
+# How far back skylight.get_rewards looks for redeemed rewards, as the web app does.
+REDEEMED_WINDOW = timedelta(days=30)
+
 
 def _has_assignee(data: dict) -> dict:
     """A normal chore needs an assignee; an up-for-grabs chore is
@@ -273,7 +408,7 @@ def _has_chore_metadata(data: dict) -> dict:
 UPDATE_CHORE_SCHEMA = vol.All(
     vol.Schema(
         {
-            vol.Required("chore_id"): cv.string,
+            vol.Required("chore_id"): _ID,
             vol.Optional("emoji"): vol.All(cv.string, vol.Length(min=1)),
             vol.Optional("reward_points"): _POINTS,
             **_FRAME_ID_FIELD,
@@ -303,7 +438,7 @@ def _has_completion_target(data: dict) -> dict:
 COMPLETE_CHORE_SCHEMA = vol.All(
     vol.Schema(
         {
-            vol.Required("chore_id"): cv.string,
+            vol.Required("chore_id"): _ID,
             vol.Optional("assignee"): vol.All(cv.string, vol.Length(min=1)),
             vol.Optional("category_id"): vol.All(cv.string, vol.Length(min=1)),
             vol.Optional("completed_on"): cv.date,
@@ -334,11 +469,15 @@ CREATE_LIST_SCHEMA = vol.Schema(
 )
 
 DELETE_LIST_SCHEMA = vol.Schema(
-    {vol.Required("list_id"): cv.string, **_FRAME_ID_FIELD}
+    {vol.Required("list_id"): _ID, **_FRAME_ID_FIELD}
+)
+
+DELETE_PHOTO_SCHEMA = vol.Schema(
+    {vol.Required("message_id"): _ID, **_FRAME_ID_FIELD}
 )
 
 DELETE_CHORE_SCHEMA = vol.Schema(
-    {vol.Required("chore_id"): cv.string, **_FRAME_ID_FIELD}
+    {vol.Required("chore_id"): _ID, **_FRAME_ID_FIELD}
 )
 
 CREATE_REWARD_SCHEMA = vol.Schema(
@@ -355,10 +494,32 @@ CREATE_REWARD_SCHEMA = vol.Schema(
 
 REDEEM_REWARD_SCHEMA = vol.Schema(
     {
-        vol.Required("reward_id"): cv.string,
-        vol.Optional("category_id"): cv.string,
+        vol.Required("reward_id"): _ID,
+        vol.Optional("category_id"): _ID,
         **_FRAME_ID_FIELD,
     }
+)
+
+
+def _has_star_recipients(data: dict) -> dict:
+    """Stars go to named members or to category IDs, never both or neither."""
+    if bool(data.get("who")) == bool(data.get("category_ids")):
+        raise vol.Invalid("Supply exactly one of who or category_ids")
+    if "who" in data and not all(name.strip() for name in data["who"]):
+        raise vol.Invalid("who must contain family member names")
+    return data
+
+
+ADJUST_STARS_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Required("stars"): vol.All(vol.Coerce(int), vol.Range(min=1, max=10000)),
+            vol.Optional("who"): vol.All(cv.ensure_list, [cv.string]),
+            vol.Optional("category_ids"): vol.All(cv.ensure_list, [cv.string]),
+            **_FRAME_ID_FIELD,
+        }
+    ),
+    _has_star_recipients,
 )
 
 CREATE_RECIPE_SCHEMA = vol.Schema(
@@ -380,7 +541,7 @@ PLAN_MEAL_SCHEMA = vol.Schema(
 )
 
 ADD_RECIPE_TO_GROCERY_LIST_SCHEMA = vol.Schema(
-    {vol.Required("recipe_id"): cv.string, **_FRAME_ID_FIELD}
+    {vol.Required("recipe_id"): _ID, **_FRAME_ID_FIELD}
 )
 
 
@@ -476,6 +637,365 @@ async def _create_chore(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]
     )
 
 
+def _event_window(start, end):
+    """Normalise a start/end pair: (start, end, all_day).
+
+    A bare date is all-day and ends the next day by default (HA's exclusive end
+    convention); a date and time is timed and ends an hour later by default.
+    Naive times use HA's time zone.
+    """
+    all_day = not isinstance(start, datetime)
+    if end is not None and isinstance(end, datetime) == all_day:
+        raise HomeAssistantError(
+            "Start and end must both be dates (all-day) or both be date and time."
+        )
+    if all_day:
+        end = end or start + timedelta(days=1)
+    else:
+        tz = dt_util.get_default_time_zone()
+        start = start if start.tzinfo else start.replace(tzinfo=tz)
+        end = end or start + timedelta(hours=1)
+        end = end if end.tzinfo else end.replace(tzinfo=tz)
+    if end <= start:
+        raise HomeAssistantError("The event has to end after it starts.")
+    return start, end, all_day
+
+
+def _source_calendar_list(resp: Mapping[str, Any]) -> list[dict]:
+    """Flatten a source_calendars response into name, ids and account email."""
+    accounts = {
+        str(inc.get("id")): (inc.get("attributes") or {}).get("email")
+        for inc in resp.get("included", []) or []
+        if inc.get("type") == "calendar_account"
+    }
+    out = []
+    for entry in resp.get("data", []) or []:
+        a = entry.get("attributes") or {}
+        account = (((entry.get("relationships") or {}).get("calendar_account") or {})
+                   .get("data") or {})
+        account_id = account.get("id") or a.get("calendar_account_id")
+        out.append({
+            "id": str(entry.get("id")),
+            "name": a.get("label") or a.get("name") or a.get("source_id") or "",
+            "calendar_id": a.get("source_id"),
+            "calendar_account_id": str(account_id) if account_id is not None else None,
+            "account_email": accounts.get(str(account_id)),
+            "editable": bool(a.get("editable")),
+            "default_for_new_events": bool(a.get("default_for_new_events")),
+        })
+    return out
+
+
+async def _resolve_calendar(api: SkylightAPI, frame_id: str, wanted: str) -> dict:
+    """Find a writable connected calendar by name, "account/name" or id.
+
+    Skylight only copies an event to Google or iCloud when the event names that
+    calendar; a matching name alone isn't enough, so an unknown or read-only one
+    is an error rather than an event that silently stays on the frame.
+    """
+    calendars = [
+        c for c in _source_calendar_list(await api.get_source_calendars(frame_id))
+        if c["editable"] and c["calendar_id"] and c["calendar_account_id"]
+    ]
+    key = wanted.strip().casefold()
+
+    def labels(c):
+        yield c["id"]
+        yield c["name"].casefold()
+        if c["account_email"]:
+            yield f'{c["account_email"]}/{c["name"]}'.casefold()
+
+    matches = [c for c in calendars if key in labels(c)]
+    if len(matches) == 1:
+        return matches[0]
+    known = ", ".join(
+        sorted(f'{c["account_email"]}/{c["name"]}' if c["account_email"] else c["name"]
+               for c in calendars)
+    ) or "none"
+    if matches:
+        raise HomeAssistantError(
+            f"More than one Skylight calendar is called {wanted!r}; "
+            f"use account/name. Writable calendars: {known}."
+        )
+    raise HomeAssistantError(
+        f"No writable Skylight calendar called {wanted!r}. Writable calendars: {known}."
+    )
+
+
+async def _calendar_target(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> dict:
+    if not (wanted := data.get("calendar")):
+        return {}
+    cal = await _resolve_calendar(api, frame_id, wanted)
+    return {"calendar_account_id": cal["calendar_account_id"], "calendar_id": cal["calendar_id"]}
+
+
+async def _get_calendars(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> dict:
+    """List the connected calendars, so callers know what ``calendar`` accepts."""
+    return {"calendars": _source_calendar_list(await api.get_source_calendars(frame_id))}
+
+
+async def _create_event(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
+    """Create an event on the frame, optionally for family members.
+
+    It lands on the frame's own calendar, or on a connected calendar when
+    ``calendar`` names one.
+
+    This is what ``calendar.create_event`` can't do: the generic HA action has no
+    way to say whose event it is, so events made there show up unassigned.
+    """
+    start, end, all_day = _event_window(data["start"], data.get("end"))
+    category_ids = list(data.get("category_ids") or [])
+    if names := data.get("assignees"):
+        category_ids += await _resolve_assignees(api, frame_id, names)
+    await api.create_calendar_event(
+        frame_id,
+        summary=data["summary"],
+        starts_at=start.isoformat(),
+        ends_at=end.isoformat(),
+        all_day=all_day,
+        description=data.get("description"),
+        location=data.get("location"),
+        category_ids=list(dict.fromkeys(category_ids)) or None,
+        timezone=str(dt_util.get_default_time_zone()),
+        **await _calendar_target(api, frame_id, data),
+    )
+
+
+async def _update_event(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
+    """Change only the supplied fields of one event, including who it's for."""
+    attributes: dict[str, Any] = {}
+    if "summary" in data:
+        attributes["summary"] = data["summary"]
+    for key in ("description", "location"):
+        if key in data:
+            attributes[key] = data[key] or ""
+    if "start" in data:
+        start, end, all_day = _event_window(data["start"], data.get("end"))
+        attributes.update(
+            starts_at=start.isoformat(), ends_at=end.isoformat(), all_day=all_day
+        )
+    elif "end" in data:
+        raise HomeAssistantError("Pass start together with end when moving an event.")
+    if "assignees" in data or "category_ids" in data:
+        category_ids = list(data.get("category_ids") or [])
+        if names := data.get("assignees"):
+            category_ids += await _resolve_assignees(api, frame_id, names)
+        attributes["category_ids"] = list(dict.fromkeys(category_ids))
+    if not attributes:
+        raise HomeAssistantError("Nothing to change: pass at least one field to update.")
+    attributes["timezone"] = str(dt_util.get_default_time_zone())
+    await api.update_calendar_event(frame_id, data["event_id"], attributes)
+
+
+async def _delete_event(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
+    await api.delete_calendar_event(frame_id, data["event_id"])
+
+
+def _event_category_ids(ev: Mapping[str, Any]) -> list[str]:
+    """Family-member (category) IDs on one calendar event, whichever shape the feed uses.
+
+    The create/update body takes a flat ``category_ids`` list, but the read feed has been
+    seen to carry members elsewhere, so accept the attribute and JSON:API relationship forms.
+    """
+    def ids_of(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            value = value.get("data", value)
+            if isinstance(value, dict):
+                value = [value]
+        if not isinstance(value, (list, tuple)):
+            value = [value]
+        out = []
+        for item in value:
+            item_id = item.get("id") if isinstance(item, dict) else item
+            if item_id not in (None, ""):
+                out.append(str(item_id))
+        return out
+
+    attrs = ev.get("attributes") or {}
+    rels = ev.get("relationships") or {}
+    for value in (
+        attrs.get("category_ids"), attrs.get("categories"), attrs.get("category_id"),
+        rels.get("categories"), rels.get("category"),
+    ):
+        if found := ids_of(value):
+            return found
+    _LOGGER.debug(
+        "Skylight event %s: no family members found (attribute keys %s, relationship keys %s)",
+        ev.get("id"), sorted(attrs), sorted(rels),
+    )
+    return []
+
+
+async def _get_events(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> dict:
+    """List events with their Skylight IDs and family members (read-only).
+
+    calendar.get_events returns neither, so edits and deletes need this to find
+    the event they mean.
+    """
+    start: date = data.get("start") or dt_util.now().date()
+    end: date = data.get("end") or start + timedelta(days=14)
+    if end < start:
+        raise HomeAssistantError("end must not be before start.")
+    query = (data.get("query") or "").strip().casefold()
+    names = {
+        str(c.get("id")): (c.get("attributes") or {}).get("label") or ""
+        for c in (await api.get_categories(frame_id)).get("data", []) or []
+    }
+    raw = await api.get_calendar_events(
+        frame_id, start.isoformat(), (end + timedelta(days=1)).isoformat(),
+        timezone=str(dt_util.get_default_time_zone()),
+    )
+    events = []
+    for ev in raw.get("data", []) or []:
+        attrs = ev.get("attributes") or {}
+        summary = attrs.get("summary") or ""
+        if query and query not in summary.casefold():
+            continue
+        ids = _event_category_ids(ev)
+        events.append(
+            {
+                "event_id": str(ev.get("id")),
+                "summary": summary,
+                "start": attrs.get("starts_at"),
+                "end": attrs.get("ends_at"),
+                "all_day": bool(attrs.get("all_day")),
+                "location": attrs.get("location") or "",
+                "description": attrs.get("description") or "",
+                "assignees": [names.get(i, i) for i in ids],
+            }
+        )
+    events.sort(key=lambda e: e["start"] or "")
+    return {"events": events}
+
+
+def _reward_category_id(reward: Mapping[str, Any]) -> str:
+    """The family member a reward belongs to: Skylight gives each reward one category."""
+    rel = ((reward.get("relationships") or {}).get("category") or {}).get("data")
+    if isinstance(rel, dict) and rel.get("id") is not None:
+        return str(rel["id"])
+    attrs = reward.get("attributes") or {}
+    if attrs.get("category_id") is not None:
+        return str(attrs["category_id"])
+    many = ((reward.get("relationships") or {}).get("categories") or {}).get("data") or []
+    return str(many[0].get("id")) if many and isinstance(many[0], dict) else ""
+
+
+async def _get_rewards(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> dict:
+    """List rewards with their IDs, star cost and family member (read-only).
+
+    skylight.redeem_reward needs a reward_id and the member's category_id; nothing else
+    gives them. Skylight keeps one reward record per family member, so the same reward
+    appears once for each member it was made for.
+    """
+    query = (data.get("query") or "").strip().casefold()
+    who = (data.get("who") or "").strip().casefold()
+    include_redeemed = bool(data.get("include_redeemed"))
+    names = {
+        str(c.get("id")): (c.get("attributes") or {}).get("label") or ""
+        for c in (await api.get_categories(frame_id)).get("data", []) or []
+    }
+    if include_redeemed:
+        now = dt_util.now()
+        raw = await api.get_rewards(
+            frame_id, (now - REDEEMED_WINDOW).isoformat(), now.isoformat()
+        )
+    else:
+        raw = await api.get_rewards(frame_id)
+    records = (raw or {}).get("data") or []
+    rewards = []
+    for reward in records if isinstance(records, list) else []:
+        if not isinstance(reward, dict):
+            continue
+        attrs = reward.get("attributes") or {}
+        name = attrs.get("name") or ""
+        category_id = _reward_category_id(reward)
+        member = names.get(category_id, "")
+        redeemed_at = attrs.get("redeemed_at")
+        if redeemed_at and not include_redeemed:
+            continue
+        if query and query not in name.casefold():
+            continue
+        if who and not member.casefold().startswith(who):
+            continue
+        rewards.append(
+            {
+                "reward_id": str(reward.get("id")),
+                "name": name,
+                "point_value": attrs.get("point_value"),
+                "emoji": attrs.get("emoji_icon") or "",
+                "description": attrs.get("description") or "",
+                "category_id": category_id,
+                "who": member,
+                "redeemed": bool(redeemed_at),
+                "redeemed_at": redeemed_at,
+                "stays_available": bool(attrs.get("respawn_on_redemption")),
+            }
+        )
+    rewards.sort(key=lambda r: (r["who"].casefold(), r["point_value"] or 0, r["name"].casefold()))
+    return {"rewards": rewards}
+
+
+async def _get_photos(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> dict:
+    """List the frame's uploaded photos and videos with their IDs (read-only).
+
+    skylight.delete_photo needs the message ID of an upload, and the
+    latest-photo image entity shows only the newest one. The feed is paged
+    (``meta.next_page_token``), so pages are followed until ``limit`` is
+    reached. ``has_more`` means "more may exist": something was left on the
+    page where the limit hit, or the feed advertised a next page — that next
+    page may still hold no media. Items without an ``asset_type`` are not
+    media and are skipped, as are rows without a usable id. At most 50 pages
+    are read, so a server that keeps minting fresh page tokens cannot keep
+    this running.
+    """
+    limit = int(data.get("limit") or 25)
+    photos: list[dict] = []
+    has_more = False
+    token = "__START__"
+    seen_tokens: set[str] = set()
+    for _ in range(50):
+        seen_tokens.add(token)
+        resp = await api.get_messages(frame_id, token)
+        if not isinstance(resp, dict):
+            break
+        items = resp.get("data")
+        meta = resp.get("meta") if isinstance(resp.get("meta"), dict) else {}
+        if isinstance(items, list):
+            for item in items:
+                attrs = item.get("attributes") if isinstance(item, dict) else None
+                attrs = attrs if isinstance(attrs, dict) else {}
+                if not attrs.get("asset_type"):
+                    continue
+                photo_id = str(item.get("id") or attrs.get("id") or "")
+                if not photo_id:
+                    continue
+                if len(photos) >= limit:
+                    has_more = True
+                    break
+                photos.append(
+                    {
+                        "id": photo_id,
+                        "caption": attrs.get("caption"),
+                        "created_at": attrs.get("created_at"),
+                        "asset_type": attrs.get("asset_type"),
+                        "status": attrs.get("status"),
+                        "sender_id": attrs.get("sender_id"),
+                    }
+                )
+        if has_more or len(photos) >= limit:
+            has_more = has_more or bool(meta.get("has_next"))
+            break
+        token = meta.get("next_page_token")
+        token = token if isinstance(token, str) and token else ""
+        if not token or not meta.get("has_next") or token in seen_tokens:
+            break
+    else:
+        has_more = True  # hit the page cap: more may exist
+    return {"photos": photos, "count": len(photos), "has_more": has_more}
+
+
 async def _update_chore(
     api: SkylightAPI, frame_id: str, data: Mapping[str, Any]
 ) -> None:
@@ -560,6 +1080,15 @@ async def _delete_list(api: SkylightAPI, frame_id: str, data: Mapping[str, Any])
     await api.delete_list(frame_id, data["list_id"])
 
 
+async def _delete_photo(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
+    """Delete one uploaded photo or video from the frame.
+
+    The message_id comes from skylight.get_photos, or the id attribute of the
+    latest-photo image entity for the newest upload.
+    """
+    await api.delete_message(frame_id, data["message_id"])
+
+
 async def _delete_chore(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
     """Delete a chore outright — the only supported way to remove an
     up-for-grabs chore, since it has no assignee and so never appears in a
@@ -584,6 +1113,26 @@ async def _create_reward(api: SkylightAPI, frame_id: str, data: Mapping[str, Any
 
 async def _redeem_reward(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
     await api.redeem_reward(frame_id, data["reward_id"], data.get("category_id"))
+
+
+async def _star_recipients(
+    api: SkylightAPI, frame_id: str, data: Mapping[str, Any]
+) -> list[str]:
+    if names := data.get("who"):
+        return await _resolve_assignees(api, frame_id, names)
+    return list(data["category_ids"])
+
+
+async def _add_stars(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
+    await api.adjust_reward_points(
+        frame_id, await _star_recipients(api, frame_id, data), data["stars"]
+    )
+
+
+async def _remove_stars(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
+    await api.adjust_reward_points(
+        frame_id, await _star_recipients(api, frame_id, data), -data["stars"]
+    )
 
 
 async def _create_recipe(api: SkylightAPI, frame_id: str, data: Mapping[str, Any]) -> None:
@@ -612,15 +1161,21 @@ async def _add_recipe_to_grocery(
 
 # (service name, schema, coordinator to refresh afterwards, action)
 _WRITE_SERVICES: tuple[tuple[str, vol.Schema, str, ServiceAction], ...] = (
+    (SERVICE_CREATE_EVENT, CREATE_EVENT_SCHEMA, "calendar_coordinator", _create_event),
+    (SERVICE_UPDATE_EVENT, UPDATE_EVENT_SCHEMA, "calendar_coordinator", _update_event),
+    (SERVICE_DELETE_EVENT, DELETE_EVENT_SCHEMA, "calendar_coordinator", _delete_event),
     (SERVICE_CREATE_CHORE, CREATE_CHORE_SCHEMA, "sensor_coordinator", _create_chore),
     (SERVICE_UPDATE_CHORE, UPDATE_CHORE_SCHEMA, "sensor_coordinator", _update_chore),
     (SERVICE_COMPLETE_CHORE, COMPLETE_CHORE_SCHEMA, "sensor_coordinator", _complete_chore),
     (SERVICE_CREATE_TASK, CREATE_TASK_SCHEMA, "sensor_coordinator", _create_task),
     (SERVICE_CREATE_LIST, CREATE_LIST_SCHEMA, "lists_coordinator", _create_list),
     (SERVICE_DELETE_LIST, DELETE_LIST_SCHEMA, "lists_coordinator", _delete_list),
+    (SERVICE_DELETE_PHOTO, DELETE_PHOTO_SCHEMA, "photos_coordinator", _delete_photo),
     (SERVICE_DELETE_CHORE, DELETE_CHORE_SCHEMA, "sensor_coordinator", _delete_chore),
     (SERVICE_CREATE_REWARD, CREATE_REWARD_SCHEMA, "sensor_coordinator", _create_reward),
     (SERVICE_REDEEM_REWARD, REDEEM_REWARD_SCHEMA, "sensor_coordinator", _redeem_reward),
+    (SERVICE_ADD_STARS, ADJUST_STARS_SCHEMA, "sensor_coordinator", _add_stars),
+    (SERVICE_REMOVE_STARS, ADJUST_STARS_SCHEMA, "sensor_coordinator", _remove_stars),
     (SERVICE_CREATE_RECIPE, CREATE_RECIPE_SCHEMA, "sensor_coordinator", _create_recipe),
     (SERVICE_PLAN_MEAL, PLAN_MEAL_SCHEMA, "sensor_coordinator", _plan_meal),
     (
@@ -631,7 +1186,14 @@ _WRITE_SERVICES: tuple[tuple[str, vol.Schema, str, ServiceAction], ...] = (
     ),
 )
 
-_ALL_SERVICES = (SERVICE_UPLOAD_MEDIA, *(name for name, *_ in _WRITE_SERVICES))
+_ALL_SERVICES = (
+    SERVICE_UPLOAD_MEDIA,
+    SERVICE_GET_EVENTS,
+    SERVICE_GET_REWARDS,
+    SERVICE_GET_CALENDARS,
+    SERVICE_GET_PHOTOS,
+    *(name for name, *_ in _WRITE_SERVICES),
+)
 
 
 async def _async_authorize_frame_write(
@@ -641,7 +1203,9 @@ async def _async_authorize_frame_write(
 
     HA's generic service dispatch preserves user context but does not enforce
     entity permissions for domain services. Context-free trusted automations
-    retain their existing behavior. Media upload additionally needs an admin.
+    retain their existing behavior. Media upload and photo deletion — the two
+    surfaces that change what the family sees on the frame — additionally
+    need an admin.
     """
     if not call.context.user_id:
         return
@@ -650,7 +1214,7 @@ async def _async_authorize_frame_write(
         raise UnknownUser(context=call.context)
     if not user.is_active:
         raise Unauthorized(context=call.context)
-    if call.service == SERVICE_UPLOAD_MEDIA:
+    if call.service in (SERVICE_UPLOAD_MEDIA, SERVICE_DELETE_PHOTO):
         if not user.is_admin:
             raise Unauthorized(context=call.context)
         return
@@ -672,10 +1236,12 @@ def _make_write_handler(
         await _async_authorize_frame_write(hass, call, entry_data["frame_id"])
         try:
             await action(entry_data["api"], entry_data["frame_id"], call.data)
-        except SkylightAPIError as err:
-            raise HomeAssistantError(
-                f"Skylight rejected {DOMAIN}.{call.service}: {err}"
-            ) from err
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action=f"calling skylight.{call.service}",
+                api_message=f"Skylight rejected {DOMAIN}.{call.service}: {err}",
+            )
         coordinator = entry_data.get(coordinator_key)
         if coordinator is not None:
             await coordinator.async_request_refresh()
@@ -697,11 +1263,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         api: SkylightAPI = entry_data["api"]
         frame_id: str = entry_data["frame_id"]
 
-        # Validate + read the file. Path check is defensive — HA doesn't restrict
-        # local paths but we surface an actionable error early.
+        # Validate + read the file. The allowlist check is string logic — cheap
+        # and first, so a disallowed path never gets stat'ed at all. The
+        # existence check IS a filesystem stat: keep it off the event loop in
+        # the executor, together with the read itself.
         path = Path(file_path).expanduser()
-        if not path.is_file():
-            raise HomeAssistantError(f"File not found: {path}")
 
         # Enforce allowlist_external_dirs so users can't sneak arbitrary reads.
         if not hass.config.is_allowed_path(str(path)):
@@ -711,6 +1277,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 "configuration.yaml, or drop the file into /config."
             )
 
+        def _read_upload() -> bytes:
+            if not path.is_file():
+                raise FileNotFoundError(f"File not found: {path}")
+            return path.read_bytes()
+
         ext = path.suffix.lstrip(".").lower() or "jpg"
         if ext not in _ALLOWED_EXTS:
             raise HomeAssistantError(
@@ -719,8 +1290,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
             )
         content_type = mimetypes.guess_type(str(path))[0] or f"image/{ext}"
 
-        # Read off the event loop.
-        file_data = await hass.async_add_executor_job(path.read_bytes)
+        # Stat + read off the event loop.
+        try:
+            file_data = await hass.async_add_executor_job(_read_upload)
+        except FileNotFoundError as err:
+            raise HomeAssistantError(str(err)) from err
 
         _LOGGER.info(
             "Skylight upload_media: uploading %s (%d bytes, %s) to frame %s",
@@ -734,8 +1308,12 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 content_type=content_type,
                 caption=caption,
             )
-        except SkylightAPIError as err:
-            raise HomeAssistantError(f"Skylight upload failed: {err}") from err
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="uploading media",
+                api_message=f"Skylight upload failed: {err}",
+            )
 
         msg_ids = (result or {}).get("data", {}).get("message_ids", [])
         _LOGGER.info(
@@ -762,6 +1340,74 @@ def _async_register_services(hass: HomeAssistant) -> None:
             _make_write_handler(hass, coordinator_key, action),
             schema=schema,
         )
+
+    async def _handle_get_events(call: ServiceCall) -> ServiceResponse:
+        entry_data = _resolve_entry(hass, call.data.get("frame_id"))
+        await _async_authorize_frame_write(hass, call, entry_data["frame_id"])
+        try:
+            return await _get_events(entry_data["api"], entry_data["frame_id"], call.data)
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="fetching events",
+                api_message=f"Skylight rejected {DOMAIN}.get_events: {err}",
+            )
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_GET_EVENTS, _handle_get_events,
+        schema=GET_EVENTS_SCHEMA, supports_response=SupportsResponse.ONLY,
+    )
+
+    async def _handle_get_rewards(call: ServiceCall) -> ServiceResponse:
+        entry_data = _resolve_entry(hass, call.data.get("frame_id"))
+        await _async_authorize_frame_write(hass, call, entry_data["frame_id"])
+        try:
+            return await _get_rewards(entry_data["api"], entry_data["frame_id"], call.data)
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="fetching rewards",
+                api_message=f"Skylight rejected {DOMAIN}.get_rewards: {err}",
+            )
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_GET_REWARDS, _handle_get_rewards,
+        schema=GET_REWARDS_SCHEMA, supports_response=SupportsResponse.ONLY,
+    )
+
+    async def _handle_get_calendars(call: ServiceCall) -> ServiceResponse:
+        entry_data = _resolve_entry(hass, call.data.get("frame_id"))
+        await _async_authorize_frame_write(hass, call, entry_data["frame_id"])
+        try:
+            return await _get_calendars(entry_data["api"], entry_data["frame_id"], call.data)
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="fetching calendars",
+                api_message=f"Skylight rejected {DOMAIN}.get_calendars: {err}",
+            )
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_GET_CALENDARS, _handle_get_calendars,
+        schema=GET_CALENDARS_SCHEMA, supports_response=SupportsResponse.ONLY,
+    )
+
+    async def _handle_get_photos(call: ServiceCall) -> ServiceResponse:
+        entry_data = _resolve_entry(hass, call.data.get("frame_id"))
+        await _async_authorize_frame_write(hass, call, entry_data["frame_id"])
+        try:
+            return await _get_photos(entry_data["api"], entry_data["frame_id"], call.data)
+        except (SkylightAPIError, SkylightAuthError) as err:
+            raise_write_error(
+                err,
+                auth_action="fetching photos",
+                api_message=f"Skylight rejected {DOMAIN}.get_photos: {err}",
+            )
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_GET_PHOTOS, _handle_get_photos,
+        schema=GET_PHOTOS_SCHEMA, supports_response=SupportsResponse.ONLY,
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

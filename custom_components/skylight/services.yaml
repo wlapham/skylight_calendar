@@ -25,7 +25,231 @@ upload_media:
       description: >-
         Target frame ID. Only required when multiple Skylight frames are
         configured. When omitted, the single configured frame is used.
-      example: "5377413"
+      example: "1234567"
+      selector:
+        text: {}
+
+create_event:
+  name: Create event
+  description: >-
+    Add an event to the frame's calendar, or to a connected calendar chosen
+    with Sync to calendar, optionally assigned to one or more family members
+    so it shows in their colour on the frame.
+  fields:
+    summary:
+      name: Title
+      description: What the event is.
+      required: true
+      example: Dentist
+      selector:
+        text: {}
+    start:
+      name: Start
+      description: >-
+        A date for an all-day event, or a date and time for a timed one.
+        Times without a zone use Home Assistant's time zone.
+      required: true
+      example: "2026-12-10 15:00:00"
+      selector:
+        text: {}
+    end:
+      name: End
+      description: >-
+        Same type as Start. Defaults to one hour after Start for a timed
+        event, or the next day for an all-day event (the end date is
+        exclusive, as in Home Assistant's calendar actions).
+      example: "2026-12-10 16:00:00"
+      selector:
+        text: {}
+    assignees:
+      name: Assignees
+      description: >-
+        Family member names, one or several, matched case-insensitively
+        against the frame's profiles. One event is shared by all of them.
+      example: '["Alex"]'
+      selector:
+        object: {}
+    category_ids:
+      name: Family member IDs
+      description: Category IDs to assign, as an alternative to Assignees.
+      example: '["23469502"]'
+      selector:
+        object: {}
+    description:
+      name: Description
+      description: Notes shown with the event.
+      selector:
+        text:
+          multiline: true
+    location:
+      name: Location
+      description: Where the event is.
+      selector:
+        text: {}
+    calendar:
+      name: Sync to calendar
+      description: >-
+        A connected Google or iCloud calendar to copy the event to, by its
+        name (or account/name when two share a name). skylight.get_calendars
+        lists them. Without it the event stays on the frame only.
+      example: Home
+      selector:
+        text: {}
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are
+        configured. When omitted, the single configured frame is used.
+      example: "1234567"
+      selector:
+        text: {}
+
+update_event:
+  name: Update event
+  description: >-
+    Change an event on the frame's calendar: title, time, notes, place or family members. Only the fields you pass change.
+  fields:
+    event_id:
+      name: Event ID
+      description: >-
+        The event's ID from skylight.get_events. calendar.get_events doesn't return it.
+      required: true
+      example: "1234567"
+      selector:
+        text: {}
+    summary:
+      name: Title
+      description: >-
+        New title.
+      selector:
+        text: {}
+    start:
+      name: Start
+      description: >-
+        New start: a date for all day, or a date and time. Moving an event needs start; end defaults as in Create event.
+      example: "2026-12-10 15:00:00"
+      selector:
+        text: {}
+    end:
+      name: End
+      description: >-
+        New end, same type as Start. Only used together with Start.
+      selector:
+        text: {}
+    assignees:
+      name: Assignees
+      description: >-
+        Family member names. Replaces who the event is for; an empty list unassigns it.
+      example: '["Alex"]'
+      selector:
+        object: {}
+    category_ids:
+      name: Family member IDs
+      description: >-
+        Category IDs, as an alternative to Assignees.
+      selector:
+        object: {}
+    description:
+      name: Description
+      description: >-
+        New notes.
+      selector:
+        text:
+          multiline: true
+    location:
+      name: Location
+      description: >-
+        New location.
+      selector:
+        text: {}
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are configured. When omitted, the single configured frame is used.
+      selector:
+        text: {}
+
+delete_event:
+  name: Delete event
+  description: >-
+    Permanently delete one event from the frame's calendar.
+  fields:
+    event_id:
+      name: Event ID
+      description: >-
+        The event's ID from skylight.get_events. calendar.get_events doesn't return it.
+      required: true
+      example: "1234567"
+      selector:
+        text: {}
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are configured. When omitted, the single configured frame is used.
+      selector:
+        text: {}
+
+get_events:
+  name: Get events
+  description: >-
+    List events with their IDs and family members, for use with Update event and Delete event.
+  fields:
+    start:
+      name: Start
+      description: >-
+        First day to list. Defaults to today.
+      selector:
+        date: {}
+    end:
+      name: End
+      description: >-
+        Last day to list (inclusive). Defaults to 14 days after Start.
+      selector:
+        date: {}
+    query:
+      name: Title contains
+      description: >-
+        Only events whose title contains this text (case-insensitive).
+      example: Alex
+      selector:
+        text: {}
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are configured. When omitted, the single configured frame is used.
+      selector:
+        text: {}
+
+get_rewards:
+  name: Get rewards
+  description: >-
+    List rewards with their IDs, star cost and family member, for use with Redeem reward.
+  fields:
+    query:
+      name: Name contains
+      description: >-
+        Only rewards whose name contains this text (case-insensitive).
+      example: Lego
+      selector:
+        text: {}
+    who:
+      name: Family member
+      description: >-
+        Only rewards for the family member whose name starts with this text.
+      example: Alex
+      selector:
+        text: {}
+    include_redeemed:
+      name: Include redeemed
+      description: >-
+        Also list rewards redeemed in the last 30 days.
+      default: false
+      selector:
+        boolean: {}
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are configured. When omitted, the single configured frame is used.
       selector:
         text: {}
 
@@ -132,7 +356,7 @@ update_chore:
       name: Chore series ID
       description: Bare numeric series ID, without an occurrence date suffix.
       required: true
-      example: "12345"
+      example: "1234567"
       selector:
         text: {}
     emoji:
@@ -176,7 +400,7 @@ complete_chore:
     category_id:
       name: Family member ID
       description: Existing linked family member on this frame; alternative to a name.
-      example: "67890"
+      example: "1234567"
       selector:
         text: {}
     completed_on:
@@ -264,6 +488,23 @@ delete_list:
         text: {}
     frame_id: *frame_id
 
+delete_photo:
+  name: Delete photo
+  description: >-
+    Permanently delete one uploaded photo or video from the frame. Find the
+    message ID with the Get photos action, or in the id attribute of the
+    latest-photo image entity. Like Upload media, this needs an administrator
+    when a signed-in user runs it.
+  fields:
+    message_id:
+      name: Message ID
+      description: ID of the photo or video to delete, from the Get photos action.
+      required: true
+      example: "1234567"
+      selector:
+        text: {}
+    frame_id: *frame_id
+
 delete_chore:
   name: Delete chore
   description: >-
@@ -277,7 +518,7 @@ delete_chore:
         ID from a chores sensor. An occurrence ID such as 12345-2026-11-04
         deletes its whole series.
       required: true
-      example: "12345"
+      example: "1234567"
       selector:
         text: {}
     frame_id: *frame_id
@@ -341,9 +582,71 @@ redeem_reward:
     category_id:
       name: Family member ID
       description: Category ID of the member spending the points.
-      example: "9115870"
+      example: "1234567"
       selector:
         text: {}
+    frame_id: *frame_id
+
+add_stars:
+  name: Add stars
+  description: >-
+    Give stars to one or more family members without a chore, like the Skylight app's Give stars.
+  fields:
+    stars:
+      name: Stars
+      description: Stars to give each member.
+      required: true
+      example: 2
+      selector:
+        number:
+          min: 1
+          max: 10000
+          mode: box
+    who:
+      name: Who
+      description: >-
+        Family member names, one or several, matched case-insensitively against
+        the frame's profiles. Either this or Family member IDs is required.
+      example: '["Alex"]'
+      selector:
+        object: {}
+    category_ids:
+      name: Family member IDs
+      description: Category IDs, as an alternative to Who.
+      example: '["1234567"]'
+      selector:
+        object: {}
+    frame_id: *frame_id
+
+remove_stars:
+  name: Remove stars
+  description: >-
+    Take stars away from one or more family members. Skylight only allows this with a Calendar Plus subscription.
+  fields:
+    stars:
+      name: Stars
+      description: Stars to take from each member.
+      required: true
+      example: 2
+      selector:
+        number:
+          min: 1
+          max: 10000
+          mode: box
+    who:
+      name: Who
+      description: >-
+        Family member names, one or several, matched case-insensitively against
+        the frame's profiles. Either this or Family member IDs is required.
+      example: '["Alex"]'
+      selector:
+        object: {}
+    category_ids:
+      name: Family member IDs
+      description: Category IDs, as an alternative to Who.
+      example: '["1234567"]'
+      selector:
+        object: {}
     frame_id: *frame_id
 
 create_recipe:
@@ -366,9 +669,10 @@ create_recipe:
     meal_category_id:
       name: Meal slot ID
       description: >-
-        Meal category ID (breakfast, lunch, dinner, snack) this recipe belongs
-        to.
-      example: "9115872"
+        Meal category ID for the slot this recipe belongs to. IDs differ per
+        account: each Breakfast/Lunch/Dinner/Snack sensor shows its own as
+        `category_id`.
+      example: "1234567"
       selector:
         text: {}
     frame_id: *frame_id
@@ -386,9 +690,11 @@ plan_meal:
         date: {}
     meal_category_id:
       name: Meal slot ID
-      description: Meal category ID for the slot to fill.
+      description: >-
+        Meal category ID for the slot to fill. IDs differ per account: each
+        Breakfast/Lunch/Dinner/Snack sensor shows its own as `category_id`.
       required: true
-      example: "9115872"
+      example: "1234567"
       selector:
         text: {}
     recipe_id:
@@ -412,3 +718,42 @@ add_recipe_to_grocery_list:
       selector:
         text: {}
     frame_id: *frame_id
+
+get_calendars:
+  name: Get calendars
+  description: >-
+    List the calendars connected to the frame. Sync to calendar accepts the
+    ones marked editable.
+  fields:
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are
+        configured. When omitted, the single configured frame is used.
+      selector:
+        text: {}
+
+get_photos:
+  name: Get photos
+  description: >-
+    List the photos and videos on the frame with their IDs, newest first, to
+    find the message ID for the Delete photo action. Returns data: photos
+    (id, caption, created_at, asset_type, status, sender_id), count, and
+    has_more, which means more may exist beyond the limit.
+  fields:
+    limit:
+      name: Limit
+      description: Maximum number of photos to return, between 1 and 100.
+      default: 25
+      example: 25
+      selector:
+        number:
+          min: 1
+          max: 100
+    frame_id:
+      name: Frame ID
+      description: >-
+        Target frame ID. Only required when multiple Skylight frames are
+        configured. When omitted, the single configured frame is used.
+      selector:
+        text: {}

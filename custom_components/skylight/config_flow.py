@@ -67,6 +67,12 @@ from .password_login import (
 
 _LOGGER = logging.getLogger(__name__)
 
+def _flow_error_for(err: Exception) -> str:
+    """Map a Skylight failure onto a config-flow form error key."""
+    if isinstance(err, SkylightAuthError):
+        return "invalid_auth"
+    return "cannot_connect"
+
 CONF_CODE = "code"
 
 
@@ -78,19 +84,28 @@ def _pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _authorize_url(challenge: str) -> str:
-    qs = _up.urlencode(
-        {
-            "client_id": OAUTH_CLIENT_ID,
-            "response_type": "code",
-            "scope": OAUTH_SCOPE,
-            "redirect_uri": OAUTH_REDIRECT_URI,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "prompt": "login",
-        }
-    )
-    return f"{OAUTH_AUTHORIZE_URL}?{qs}"
+def _authorize_url(challenge: str, *, prompt_login: bool = True) -> str:
+    """The OAuth authorize URL for ``challenge``.
+
+    ``prompt=login`` forces a fresh sign-in even when the browser already has
+    a Skylight session. The direct (email/password) sign-in needs that so it is
+    always shown the sign-in form. The browser fallback must NOT send it: with
+    it, a user with email verification is made to sign in again inside the OAuth
+    redirect flow, and Skylight's verification step lands on the dashboard
+    without ever redirecting back with a code. Without it, a browser that is
+    already signed in (verification completed) gets the code immediately.
+    """
+    params = {
+        "client_id": OAUTH_CLIENT_ID,
+        "response_type": "code",
+        "scope": OAUTH_SCOPE,
+        "redirect_uri": OAUTH_REDIRECT_URI,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    if prompt_login:
+        params["prompt"] = "login"
+    return f"{OAUTH_AUTHORIZE_URL}?{_up.urlencode(params)}"
 
 
 def _extract_code(raw: str) -> str | None:
@@ -135,9 +150,12 @@ class SkylightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return _authorize_url(self._challenge)
 
     async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
+        self,
+        user_input: dict[str, Any] | None = None,
+        *,
+        errors: dict[str, str] | None = None,
     ) -> FlowResult:
-        errors: dict[str, str] = {}
+        errors = dict(errors or {})
         email = self._email
 
         if user_input is not None:
@@ -208,7 +226,10 @@ class SkylightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         errors: dict[str, str] = {}
-        auth_url = self._ensure_pkce()
+        # Same PKCE pair as the direct attempt (its verifier is what the code
+        # must match), but without prompt=login — see _authorize_url.
+        self._ensure_pkce()
+        auth_url = _authorize_url(self._challenge, prompt_login=False)
 
         if user_input is not None:
             code = _extract_code(user_input.get(CONF_CODE, ""))
@@ -244,8 +265,8 @@ class SkylightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.warning("OAuth code exchange failed: %s", err)
             errors["base"] = "code_rejected"
             return None
-        except SkylightAPIError:
-            _LOGGER.exception("Skylight OAuth token endpoint error")
+        except (SkylightAPIError, TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.warning("Skylight OAuth token endpoint error: %s", err)
             errors["base"] = "cannot_connect"
             return None
 
@@ -263,9 +284,9 @@ class SkylightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         try:
             self._frames = await api.get_frames()
-        except SkylightAPIError:
-            _LOGGER.exception("Failed to enumerate frames")
-            errors["base"] = "cannot_connect"
+        except (SkylightAPIError, SkylightAuthError) as err:
+            _LOGGER.warning("Failed to enumerate frames: %s", err)
+            errors["base"] = _flow_error_for(err)
             return None
 
         if not self._frames:
@@ -329,6 +350,27 @@ class SkylightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _finish_reauth(self) -> FlowResult:
         entry = self._reauth_entry
         assert entry is not None
+        # A valid code from a different account must not silently rebind the
+        # entry to a frame that account cannot see: the integration would then
+        # fail every poll with no hint why. Verify ownership first.
+        frame_id = str(entry.data[CONF_FRAME_ID])
+        api = SkylightAPI(
+            session=async_get_clientsession(self.hass),
+            access_token=self._access_token,
+            refresh_token=self._refresh_token,
+            device_fingerprint=self._device_fingerprint,
+        )
+        try:
+            frames = await api.get_frames()
+        except (SkylightAuthError, SkylightAPIError) as err:
+            _LOGGER.warning("Failed to verify frame ownership during reauth: %s", err)
+            return await self.async_step_user(errors={"base": _flow_error_for(err)})
+        if frame_id not in {str(frame["id"]) for frame in frames}:
+            _LOGGER.warning(
+                "Reauth account does not own frame %s; entry left unchanged", frame_id
+            )
+            return await self.async_step_user(errors={"base": "wrong_account"})
+
         new_data = {
             **entry.data,
             CONF_ACCESS_TOKEN: self._access_token,
