@@ -474,6 +474,6 @@ class SkylightUpForGrabsTodo(SkylightMemberChoreTodo):
         ):
             raise HomeAssistantError(
                 "Skylight needs to know who did an Up for grabs chore. "
-                "Tick it off on the frame."
+                "Tick it off on the frame, or use skylight.complete_chore."
             )
         await super().async_update_todo_item(item)
